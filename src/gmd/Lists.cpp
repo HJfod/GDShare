@@ -30,24 +30,34 @@ ImportGmdList& ImportGmdList::setType(GmdListFileType type) {
 }
 
 Result<Ref<GJLevelList>> ImportGmdList::intoList() {
-    GEODE_UNWRAP_INTO(auto data, file::readString(m_impl->path)
+    GEODE_UNWRAP_INTO(auto bytes, file::readBinary(m_impl->path)
         .mapErr([this](auto const& err) { return fmt::format("Unable to read {}: {}", m_impl->path.string(), fmt::format("{}", err)); })
     );
+    if (bytes.empty()) {
+        return Err("File is empty");
+    }
+    auto data = std::string(bytes.begin(), bytes.end());
     handlePlistDataForParsing(data);
 
-    auto dict = std::make_unique<DS_Dictionary>();
-    if (!dict.get()->loadRootSubDictFromString(data)) {
-        return Err("Unable to parse list data");
+    try {
+        auto dict = std::make_unique<DS_Dictionary>();
+        if (!dict.get()->loadRootSubDictFromString(data)) {
+            return Err("Unable to parse list data (the file is corrupted or not a GD list)");
+        }
+        dict->stepIntoSubDictWithKey("root");
+
+        auto list = GJLevelList::create();
+        list->dataLoaded(dict.get());
+
+        list->m_listType = GJLevelType::Editor;
+        list->m_isEditable = true;
+
+        return Ok(list);
+    } catch (std::exception& e) {
+        return Err("Unable to parse list data: " + std::string(e.what()));
+    } catch (...) {
+        return Err("Unable to parse list data: unknown error");
     }
-    dict->stepIntoSubDictWithKey("root");
-
-    auto list = GJLevelList::create();
-    list->dataLoaded(dict.get());
-
-    list->m_listType = GJLevelType::Editor;
-    list->m_isEditable = true;
-
-    return Ok(list);
 }
 
 struct ExportGmdList::Impl {
