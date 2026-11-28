@@ -12,7 +12,12 @@ using namespace gmd;
 static std::string extensionWithoutDot(asp::fs::PathView path) {
     // asp's extension() already returns the extension without the leading dot
     if (auto ext = path.extension()) {
-        return std::string(*ext);
+        // lowercase so that e.g. "Level.GMD" is recognized as well
+        std::string res(*ext);
+        for (auto& c : res) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return res;
     }
     return "";
 }
@@ -72,27 +77,47 @@ ImportGmdFile& ImportGmdFile::setImportSong(bool song) {
     return *this;
 }
 
-geode::Result<std::string> ImportGmdFile::getLevelData() const {
-    if (!m_type) {
-        return Err(
-            "No file type set; either it couldn't have been inferred from the "
-            "file or the developer of the mod forgot to call inferType"
-        );
+// Detects the actual format of a file from its contents, as the extension 
+// can't be trusted (people rename files, or old exporters used the wrong one)
+static GmdFileType detectType(ByteVector const& data, std::optional<GmdFileType> hint) {
+    if (data.size() >= 4 && data[0] == 'P' && data[1] == 'K' && data[2] == 0x03 && data[3] == 0x04) {
+        return GmdFileType::Gmd2;
     }
-    switch (m_type.value()) {
+    // gzip magic, or a zlib header
+    if (data.size() >= 2 && data[0] == 0x1f && data[1] == 0x8b) {
+        return GmdFileType::Lvl;
+    }
+    if (data.size() >= 2 && data[0] == 0x78 && (data[1] == 0x01 || data[1] == 0x5e || data[1] == 0x9c || data[1] == 0xda)) {
+        return GmdFileType::Lvl;
+    }
+    // everything else is treated as plain text
+    (void)hint;
+    return GmdFileType::Gmd;
+}
+
+geode::Result<std::string> ImportGmdFile::getLevelData() const {
+    GEODE_UNWRAP_INTO(
+        auto data, file::readBinary(m_path)
+            .mapErr([this](auto const& err) { return fmt::format("Unable to read {}: {}", m_path.string(), errorToString(err)); })
+    );
+    if (data.empty()) {
+        return Err("File is empty");
+    }
+
+    switch (detectType(data, m_type)) {
         case GmdFileType::Gmd: {
-            return file::readString(m_path).mapErr([this](auto const& err) { return fmt::format("Unable to read {}: {}", m_path.string(), errorToString(err)); });
+            return Ok(std::string(data.begin(), data.end()));
         } break;
     
         case GmdFileType::Lvl: {
-            GEODE_UNWRAP_INTO(auto data, file::readBinary(m_path).mapErr([](auto const& err) { return errorToString(err); }));
-            unsigned char* unzippedData;
+            unsigned char* unzippedData = nullptr;
             auto count = ZipUtils::ccInflateMemory(
                 data.data(),
-                data.size(),
+                static_cast<unsigned int>(data.size()),
                 &unzippedData
             );
-            if (!count) {
+            if (count <= 0 || !unzippedData) {
+                if (unzippedData) free(unzippedData);
                 return Err("Unable to decompress level data");
             }
             auto str = std::string(
@@ -106,68 +131,69 @@ geode::Result<std::string> ImportGmdFile::getLevelData() const {
         case GmdFileType::Gmd2: {
             try {
                 GEODE_UNWRAP_INTO(
-                    auto unzip, file::Unzip::create(m_path)
+                    auto unzip, file::Unzip::create(ByteSpan(data.data(), data.size()))
                         .mapErr([](auto const& err) { return fmt::format("Unable to read file: {}", errorToString(err)); })
                 );
 
-                // read metadata
-                GEODE_UNWRAP_INTO(
-                    auto jsonData, unzip.extract("level.meta")
-                        .mapErr([](auto const& err) { return fmt::format("Unable to read metadata: {}", errorToString(err)); })
-                );
+                // read metadata. it's only needed for the song, so a missing 
+                // or broken one must not stop the level from importing
+                if (m_importSong) {
+                    do {
+                        auto jsonRes = unzip.extract("level.meta");
+                        if (!jsonRes) break;
+                        auto jsonData = std::move(jsonRes).unwrap();
+                        auto jsonParsed = matjson::parse(std::string(jsonData.begin(), jsonData.end()));
+                        if (!jsonParsed) break;
 
-                GEODE_UNWRAP_INTO(
-                    auto json, matjson::parse(std::string(jsonData.begin(), jsonData.end()))
-                        .mapErr([](auto const& err) { return fmt::format("Unable to parse metadata: {}", errorToString(err)); })
-                );
+                        JsonExpectedValue root(std::move(jsonParsed).unwrap(), "[level.meta]");
+                        std::string songFile;
+                        root.has("song-file").into(songFile);
+                        // make sure the song file name is legit. without this check 
+                        // it's possible to do arbitary code execution with gmd2
+                        if (songFile.empty() || !verifySongFileName(songFile)) break;
 
-                JsonExpectedValue root(json, "[level.meta]");
-                
-                // unzip song
-                std::string songFile;
-                root.has("song-file").into(songFile);
-                if (m_importSong && songFile.size()) {
-                    // make sure the song file name is legit. without this check 
-                    // it's possible to do arbitary code execution with gmd2
-                    if (!verifySongFileName(songFile)) {
-                        return Err(fmt::format("Song file name '{}' is invalid!", songFile));
-                    }
+                        auto songRes = unzip.extract(songFile);
+                        if (!songRes) break;
+                        auto songData = std::move(songRes).unwrap();
 
-                    GEODE_UNWRAP_INTO(
-                        auto songData, unzip.extract(songFile)
-                            .mapErr([](auto const& err) { return fmt::format("Unable to read song file: {}", errorToString(err)); })
-                    );
+                        std::filesystem::path songTargetPath;
+                        if (root.has("song-is-custom").get<bool>()) {
+                            songTargetPath = std::string(MusicDownloadManager::sharedState()->pathForSong(
+                                std::stoi(songFile.substr(0, songFile.find_first_of(".")))
+                            ));
+                        } else {
+                            songTargetPath = "Resources/" + songFile;
+                        }
 
-                    std::filesystem::path songTargetPath;
-                    if (root.has("song-is-custom").get<bool>()) {
-                        songTargetPath = std::string(MusicDownloadManager::sharedState()->pathForSong(
-                            std::stoi(songFile.substr(0, songFile.find_first_of(".")))
-                        ));
-                    } else {
-                        songTargetPath = "Resources/" + songFile;
-                    }
-
-                    // if we're replacing a file, figure out a different name 
-                    // for the old one
-                    std::filesystem::path oldSongPath = songTargetPath;
-                    while (std::filesystem::exists(oldSongPath)) {
-                        // @geode-ignore(unknown-resource)
-                        oldSongPath.replace_filename(oldSongPath.stem().string() + "_.mp3");
-                    }
-                    if (std::filesystem::exists(oldSongPath)) {
-                        std::filesystem::rename(songTargetPath, oldSongPath);
-                    }
-                    (void)file::writeBinary(asp::fs::Path(songTargetPath.string()), songData);
+                        // if we're replacing a file, figure out a different name 
+                        // for the old one
+                        std::filesystem::path oldSongPath = songTargetPath;
+                        while (std::filesystem::exists(oldSongPath)) {
+                            // @geode-ignore(unknown-resource)
+                            oldSongPath.replace_filename(oldSongPath.stem().string() + "_.mp3");
+                        }
+                        if (std::filesystem::exists(oldSongPath)) {
+                            std::filesystem::rename(songTargetPath, oldSongPath);
+                        }
+                        (void)file::writeBinary(asp::fs::Path(songTargetPath.string()), songData);
+                    } while (false);
                 }
 
-                GEODE_UNWRAP_INTO(
-                    auto levelData, unzip.extract("level.data")
-                        .mapErr([](auto const& err) { return fmt::format("Unable to read level data: {}", errorToString(err)); })
-                );
-
-                return Ok(std::string(levelData.begin(), levelData.end()));
+                // the level data itself. try the standard name first, and a 
+                // couple of alternatives used by older exporters
+                for (auto name : { "level.data", "level.gmd", "level" }) {
+                    auto levelRes = unzip.extract(name);
+                    if (!levelRes) continue;
+                    auto bytes = std::move(levelRes).unwrap();
+                    if (!bytes.empty()) {
+                        return Ok(std::string(bytes.begin(), bytes.end()));
+                    }
+                }
+                return Err("Unable to read level data: the file doesn't contain any");
             } catch(std::exception& e) {
                 return Err("Unable to read zip: " + std::string(e.what()));
+            } catch(...) {
+                return Err("Unable to read zip: unknown error");
             }
         } break;
 
@@ -180,39 +206,81 @@ geode::Result<std::string> ImportGmdFile::getLevelData() const {
 geode::Result<GJGameLevel*> ImportGmdFile::intoLevel() const {
     GEODE_UNWRAP_INTO(auto value, getLevelData());
 
+    // some files have a layer of compression / encoding left that isn't 
+    // reflected by the container; try to unwrap a gzip'd plist
+    if (value.size() > 2 && static_cast<unsigned char>(value[0]) == 0x1f && static_cast<unsigned char>(value[1]) == 0x8b) {
+        unsigned char* out = nullptr;
+        auto count = ZipUtils::ccInflateMemory(
+            reinterpret_cast<unsigned char*>(value.data()),
+            static_cast<unsigned int>(value.size()),
+            &out
+        );
+        if (count > 0 && out) {
+            value = std::string(reinterpret_cast<const char*>(out), count);
+        }
+        if (out) free(out);
+    }
+
     auto isOldFile = handlePlistDataForParsing(value);
 
-    auto dict = std::make_unique<DS_Dictionary>();
-    if (!dict.get()->loadRootSubDictFromString(value)) {
-        return Err("Unable to parse level data");
-    }
-    dict->stepIntoSubDictWithKey("root");
-
-    auto level = GJGameLevel::create();
-    level->dataLoaded(dict.get());
-
-    level->m_isEditable = true;
-    level->m_levelType = GJLevelType::Editor;
-    level->m_stars = 0;
-    level->m_demon = 0;
-    level->m_dailyID = 0;
-    level->m_gauntletLevel = false;
-    level->m_gauntletLevel2 = false;
-
-    // old gdshare double base64 encoded the description,
-    // so we decode it again
-    if (isOldFile && level->m_levelDesc.size()) {
-        if(auto res = base64::decodeString(level->m_levelDesc)) {
-            level->m_levelDesc = res.unwrap();
+    try {
+        auto dict = std::make_unique<DS_Dictionary>();
+        if (!dict.get()->loadRootSubDictFromString(value)) {
+            return Err("Unable to parse level data (the file is corrupted or not a GD level)");
         }
-    }
+        dict->stepIntoSubDictWithKey("root");
 
-    // this is required for supporting pre-1.9 gmds
-    if(!level->m_levelString.size()) {
-        level->m_levelString = dict.get()->getStringForKey("k4");
-    }
+        auto level = GJGameLevel::create();
+        level->dataLoaded(dict.get());
 
-    return Ok(level);
+        level->m_isEditable = true;
+        level->m_levelType = GJLevelType::Editor;
+        level->m_stars = 0;
+        level->m_demon = 0;
+        level->m_dailyID = 0;
+        level->m_gauntletLevel = false;
+        level->m_gauntletLevel2 = false;
+
+        // old gdshare double base64 encoded the description,
+        // so we decode it again (only if the result looks like text, so that 
+        // a normal description that happens to be valid base64 is left alone)
+        if (isOldFile && level->m_levelDesc.size()) {
+            if (auto res = base64::decodeString(level->m_levelDesc)) {
+                auto const& decoded = res.unwrap();
+                bool looksLikeText = !decoded.empty();
+                for (auto c : decoded) {
+                    auto u = static_cast<unsigned char>(c);
+                    if (u < 0x20 && u != '\n' && u != '\r' && u != '\t') {
+                        looksLikeText = false;
+                        break;
+                    }
+                }
+                if (looksLikeText) {
+                    level->m_levelDesc = decoded;
+                }
+            }
+        }
+
+        // this is required for supporting pre-1.9 gmds
+        if (!level->m_levelString.size()) {
+            level->m_levelString = dict.get()->getStringForKey("k4");
+        }
+
+        // never leave a level without a name
+        if (!level->m_levelName.size()) {
+            std::string name;
+            if (auto stem = m_path.stem()) {
+                name = std::string(*stem);
+            }
+            level->m_levelName = name.empty() ? std::string("Imported Level") : name;
+        }
+
+        return Ok(level);
+    } catch (std::exception& e) {
+        return Err("Unable to parse level data: " + std::string(e.what()));
+    } catch (...) {
+        return Err("Unable to parse level data: unknown error");
+    }
 }
 
 ExportGmdFile::ExportGmdFile(GJGameLevel* level) : m_level(level) {}

@@ -1,6 +1,8 @@
 ## v1.7.0
  * Support for 2.2091 (Geode 6)
  * GMD API is now built into GDShare, so the separate GMD API mod is no longer required
+ * Much more robust importing: file type is detected from the contents, uppercase extensions work, messy/old plist data is cleaned up, and a broken file no longer stops the rest from importing (errors are listed at the end)
+ * Importing a gmd2 no longer fails if the song or metadata is missing
 
 
 ## v1.6.0

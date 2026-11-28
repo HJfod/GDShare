@@ -216,46 +216,94 @@ struct $modify(ImportLayer, LevelBrowserLayer) {
         async::TaskHolder<file::PickResult> exportListener;
     };
 
-    static void importFiles(std::vector<asp::fs::Path> const& paths) {
-        for (auto const& path : paths) {
-            switch (getGmdFileKind(path)) {
-                case GmdFileKind::List: {
-                    auto res = gmd::importGmdAsList(path);
-                    if (res) {
-                        LocalLevelManager::get()->m_localLists->insertObject(*res, 0);
-                    }
-                    else {
-                        return FLAlertLayer::create("Error Importing", res.unwrapErr(), "OK")->show();
-                    }
-                } break;
-
-                case GmdFileKind::Level: {
-                    auto res = gmd::importGmdAsLevel(path);
-                    if (res) {
-                        LocalLevelManager::get()->m_localLevels->insertObject(*res, 0);
-                    }
-                    else {
-                        return FLAlertLayer::create("Error Importing", res.unwrapErr(), "OK")->show();
-                    }
-                } break;
-
-                case GmdFileKind::None: {
-                    // todo: show popup to pick type
-                    return FLAlertLayer::create(
-                        "Error Importing",
-                        fmt::format("Selected file '<cp>{}</c>' is not a GMD file!", path.string()),
-                        "OK"
-                    )->show();
-                } break;
-            }
-        }
-
+    static void refreshMyLevels() {
         auto scene = CCScene::create();
         auto layer = LevelBrowserLayer::create(
             GJSearchObject::create(SearchType::MyLevels)
         );
         scene->addChild(layer);
         CCDirector::sharedDirector()->replaceScene(CCTransitionFade::create(.5f, scene));
+    }
+
+    // Tries to import a single file. The type is decided by extension, but if 
+    // that's missing / unknown (or the import fails) we still try the other 
+    // kinds so that as many files as possible get imported
+    static std::optional<std::string> importFile(asp::fs::Path const& path) {
+        auto kind = getGmdFileKind(path);
+
+        auto tryLevel = [&]() -> std::optional<std::string> {
+            auto res = gmd::importGmdAsLevel(path);
+            if (res) {
+                LocalLevelManager::get()->m_localLevels->insertObject(*res, 0);
+                return std::nullopt;
+            }
+            return res.unwrapErr();
+        };
+        auto tryList = [&]() -> std::optional<std::string> {
+            auto res = gmd::importGmdAsList(path);
+            if (res) {
+                LocalLevelManager::get()->m_localLists->insertObject(*res, 0);
+                return std::nullopt;
+            }
+            return res.unwrapErr();
+        };
+
+        switch (kind) {
+            case GmdFileKind::List: return tryList();
+            case GmdFileKind::Level: return tryLevel();
+            case GmdFileKind::None: {
+                // unknown extension: try as a level first, then as a list
+                auto levelErr = tryLevel();
+                if (!levelErr) return std::nullopt;
+                if (!tryList()) return std::nullopt;
+                return levelErr;
+            } break;
+        }
+        return "Unknown file type";
+    }
+
+    static void importFiles(std::vector<asp::fs::Path> const& paths) {
+        size_t successCount = 0;
+        std::vector<std::string> errs;
+
+        // one broken file must never stop the rest from being imported
+        for (auto const& path : paths) {
+            std::string name = path.filename() ? std::string(path.filename()->string()) : path.string();
+            try {
+                if (auto err = importFile(path)) {
+                    errs.push_back(fmt::format("<cp>{}</c>: {}", name, *err));
+                }
+                else {
+                    successCount += 1;
+                }
+            }
+            catch (std::exception const& e) {
+                errs.push_back(fmt::format("<cp>{}</c>: {}", name, e.what()));
+            }
+            catch (...) {
+                errs.push_back(fmt::format("<cp>{}</c>: unknown error", name));
+            }
+        }
+
+        if (errs.empty()) {
+            return refreshMyLevels();
+        }
+
+        auto msg = fmt::format(
+            "Imported {} of {} file{}.\n\nCould not import:\n- {}",
+            successCount, paths.size(), paths.size() == 1 ? "" : "s",
+            fmt::join(errs, "\n- ")
+        );
+        if (successCount == 0) {
+            FLAlertLayer::create("Error Importing", msg, "OK")->show();
+        }
+        else {
+            // refresh the list once the user has read what went wrong
+            createQuickPopup(
+                "Imported with Errors", msg, "OK", nullptr,
+                [](auto, bool) { refreshMyLevels(); }
+            );
+        }
     }
 
     void onImport(CCObject*) {
