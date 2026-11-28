@@ -1,3 +1,7 @@
+## v1.7.0
+ * Support for 2.2091 (Geode 6)
+ * GMD API is now built into GDShare, so the separate GMD API mod is no longer required
+
 
 ## v1.6.0
  * Allow exporting multiple levels, thanks to @RayDeeUx

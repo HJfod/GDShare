@@ -7,7 +7,7 @@
 #include <Geode/modify/LevelListLayer.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/utils/async.hpp>
-#include <hjfod.gmd-api/include/GMD.hpp>
+#include "gmd/GMD.hpp"
 
 using namespace geode::prelude;
 using namespace gmd;
@@ -36,10 +36,10 @@ template <class L>
 static arc::Future<file::PickResult> promptExportLevel(L* level) {
     auto opts = IMPORT_PICK_OPTIONS;
     if constexpr (std::is_same_v<L, GJLevelList>) {
-        opts.defaultPath = std::string(level->m_listName) + ".gmdl";
+        opts.defaultPath = asp::fs::Path(std::string(level->m_listName) + ".gmdl");
     }
     else {
-        opts.defaultPath = std::string(level->m_levelName) + ".gmd";
+        opts.defaultPath = asp::fs::Path(std::string(level->m_levelName) + ".gmd");
     }
     return file::pick(file::PickMode::SaveFile, opts);
 }
@@ -216,7 +216,7 @@ struct $modify(ImportLayer, LevelBrowserLayer) {
         async::TaskHolder<file::PickResult> exportListener;
     };
 
-    static void importFiles(std::vector<std::filesystem::path> const& paths) {
+    static void importFiles(std::vector<asp::fs::Path> const& paths) {
         for (auto const& path : paths) {
             switch (getGmdFileKind(path)) {
                 case GmdFileKind::List: {
@@ -243,7 +243,7 @@ struct $modify(ImportLayer, LevelBrowserLayer) {
                     // todo: show popup to pick type
                     return FLAlertLayer::create(
                         "Error Importing",
-                        fmt::format("Selected file '<cp>{}</c>' is not a GMD file!", path),
+                        fmt::format("Selected file '<cp>{}</c>' is not a GMD file!", path.string()),
                         "OK"
                     )->show();
                 } break;
